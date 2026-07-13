@@ -1,0 +1,420 @@
+---
+title: "Cardiometabolic Risk Analysis Using Multivariate Methods"
+author: "Roni & Samantha Martinez"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    highlight: tango
+    df_print: kable
+  pdf_document:
+    toc: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width  = 8,
+  fig.height = 5,
+  fig.align  = "center"
+)
+```
+
+------------------------------------------------------------------------
+
+# Overview
+
+This report applies multivariate statistical methods to NHANES cardiometabolic data (2011–2018) across **n = 10,616** participants. The eight biomarkers analyzed are:
+
+| Variable            | Description                     |
+|---------------------|---------------------------------|
+| `Glucose`           | Fasting blood glucose (mg/dL)   |
+| `HbA1c`             | Glycated hemoglobin (%)         |
+| `HDL`               | HDL cholesterol (mg/dL)         |
+| `Triglycerides`     | Serum triglycerides (mg/dL)     |
+| `Total_Cholesterol` | Total cholesterol (mg/dL)       |
+| `BMI`               | Body mass index (kg/m²)         |
+| `Systolic_BP`       | Systolic blood pressure (mmHg)  |
+| `Diastolic_BP`      | Diastolic blood pressure (mmHg) |
+
+Methods covered: **Descriptive statistics → Hotelling's T² → PCA → MANOVA (with H, E matrices and eigenvalues of E⁻¹H)**.
+
+------------------------------------------------------------------------
+
+# 1. Load Data
+
+```{r load-data}
+# Adjust path if needed
+raw <- read.csv("cardiometabolic_data.csv")
+
+colnames(raw) <- c(
+  "Glucose", "HbA1c", "HDL", "Triglycerides",
+  "Total_Cholesterol", "BMI", "Systolic_BP", "Diastolic_BP",
+  "Cycle"
+)
+
+n <- nrow(raw)
+p <- 8
+Y_all <- as.matrix(raw[, 1:8])
+
+cat("Dimensions:", nrow(raw), "rows x", ncol(raw), "columns\n")
+```
+
+------------------------------------------------------------------------
+
+# 2. Descriptive Statistics
+
+```{r descriptive}
+summary(raw[, 1:8])
+```
+
+## Correlation Matrix
+
+```{r correlation-matrix}
+cor_matrix <- cor(Y_all)
+round(cor_matrix, 3)
+```
+
+```{r correlation-heatmap, fig.cap="Pairwise correlations among the 8 biomarkers."}
+if (!require(corrplot, quietly = TRUE)) install.packages("corrplot")
+library(corrplot)
+
+corrplot(cor_matrix,
+         method      = "color",
+         type        = "upper",
+         addCoef.col = "black",
+         number.cex  = 0.7,
+         tl.col      = "black",
+         tl.srt      = 45,
+         title       = "Correlation Matrix — 8 Cardiometabolic Biomarkers",
+         mar         = c(0, 0, 2, 0))
+```
+
+------------------------------------------------------------------------
+
+# 3. One-Sample Hotelling's T²
+
+The one-sample Hotelling's T² tests whether the **population mean vector** equals a specified value (here **0**). It is the multivariate generalization of the one-sample t-test, and conceptually bridges:
+
+$$t\text{-test} \;\to\; \text{Hotelling's } T^2 \;\to\; \text{MANOVA}$$
+
+The test statistic is:
+
+$$T^2 = n\,(\bar{\mathbf{y}} - \boldsymbol{\mu}_0)^\top \mathbf{S}^{-1} (\bar{\mathbf{y}} - \boldsymbol{\mu}_0)$$
+
+which converts to an F-statistic:
+
+$$F = \frac{n - p}{(n-1)\,p}\,T^2 \;\sim\; F_{p,\;n-p}$$
+
+```{r hotelling-t2}
+ybar   <- colMeans(Y_all)
+S      <- cov(Y_all)
+
+T2     <- as.numeric(n * t(ybar) %*% solve(S) %*% ybar)
+F_stat <- ((n - p) / ((n - 1) * p)) * T2
+df1    <- p
+df2    <- n - p
+p_val  <- pf(F_stat, df1, df2, lower.tail = FALSE)
+
+data.frame(
+  Statistic = c("T²", "F-statistic", "df1", "df2", "p-value"),
+  Value     = c(round(T2, 2), round(F_stat, 2), df1, df2,
+                formatC(p_val, format = "e", digits = 3))
+)
+```
+
+**Interpretation:** The extremely small p-value confirms that the joint mean vector of all 8 biomarkers is significantly different from zero, as expected for biological measurements.
+
+------------------------------------------------------------------------
+
+# 4. Principal Component Analysis (PCA)
+
+PCA finds linear combinations of the biomarkers that capture maximum variance. Run on the **correlation matrix** (standardized variables) so that no single variable dominates due to scale.
+
+## 4.1 Eigenvalues and Variance Explained
+
+```{r pca-run}
+pca_result  <- prcomp(Y_all, center = TRUE, scale. = TRUE)
+eigenvalues <- pca_result$sdev^2        # λ_i = SD²
+prop_var    <- eigenvalues / sum(eigenvalues)
+cum_var     <- cumsum(prop_var)
+
+pca_table <- data.frame(
+  PC         = paste0("PC", 1:p),
+  Eigenvalue = round(eigenvalues, 4),
+  Proportion = paste0(round(prop_var * 100, 1), "%"),
+  Cumulative = paste0(round(cum_var * 100, 1), "%")
+)
+pca_table
+```
+
+**Kaiser's Rule:** Retain components with $\lambda > 1$.
+
+```{r kaiser}
+kaiser_pcs <- which(eigenvalues > 1)
+cat("Retained PCs (λ > 1):", paste(kaiser_pcs, collapse = ", "), "\n")
+cat("Cumulative variance explained:",
+    round(cum_var[max(kaiser_pcs)] * 100, 1), "%\n")
+```
+
+## 4.2 Scree Plot
+
+```{r scree-plot, fig.cap="Scree plot with Kaiser's threshold (red dashed line at λ = 1)."}
+plot(eigenvalues, type = "b", pch = 19, col = "#2c7bb6",
+     xlab = "Principal Component", ylab = expression(paste("Eigenvalue (", lambda, ")")),
+     main = "Scree Plot — Cardiometabolic PCA",
+     ylim = c(0, max(eigenvalues) + 0.3))
+abline(h = 1, col = "red", lty = 2, lwd = 1.5)
+text(kaiser_pcs, eigenvalues[kaiser_pcs] + 0.12,
+     labels = paste0("λ = ", round(eigenvalues[kaiser_pcs], 2)),
+     cex = 0.75, col = "red")
+legend("topright", legend = "Kaiser threshold (λ = 1)",
+       col = "red", lty = 2, bty = "n")
+```
+
+## 4.3 Loadings
+
+```{r pca-loadings}
+cat("Loadings for retained PCs:\n")
+round(pca_result$rotation[, kaiser_pcs], 3)
+```
+
+## 4.4 PC1 Loading Bar Chart
+
+```{r pc1-loadings, fig.cap="PC1 loadings. Negative values (red) indicate variables that increase cardiometabolic risk."}
+loadings1 <- sort(pca_result$rotation[, 1])
+bar_colors <- ifelse(loadings1 < 0, "#D73027", "#4575B4")
+
+barplot(loadings1, horiz = TRUE, las = 1,
+        col  = bar_colors,
+        main = "PC1 Loadings",
+        xlab = "Loading",
+        xlim = c(min(loadings1) - 0.1, max(loadings1) + 0.1))
+abline(v = 0, col = "black", lwd = 1.5)
+```
+
+**Interpretation:** PC1 has large negative loadings on Glucose, HbA1c, Triglycerides, BMI, and Systolic BP — all markers that increase together in metabolic syndrome. Higher PC1 score → lower risk profile.
+
+## 4.5 Biplot
+
+```{r biplot, fig.cap="PCA biplot showing observations and variable directions in the PC1-PC2 space."}
+biplot(pca_result, cex = 0.4, col = c("gray70", "red"),
+       main = "PCA Biplot — PC1 vs PC2")
+```
+
+------------------------------------------------------------------------
+
+# 5. Risk Group Assignment
+
+Risk groups are defined by **PC1 tertiles** — since PC1 captures the primary axis of metabolic variation.
+
+```{r risk-groups}
+pc_scores <- pca_result$x
+
+raw$Risk_Group <- cut(
+  pc_scores[, 1],
+  breaks         = quantile(pc_scores[, 1], probs = c(0, 1/3, 2/3, 1)),
+  labels         = c("Low Risk", "Intermediate Risk", "High Risk"),
+  include.lowest = TRUE
+)
+
+table(raw$Risk_Group)
+```
+
+## Group Means
+
+```{r group-means}
+gm <- aggregate(Y_all, by = list(Risk_Group = raw$Risk_Group), FUN = mean)
+gm[, -1] <- round(gm[, -1], 2)
+gm
+```
+
+## Boxplots — All 8 Biomarkers
+
+```{r boxplots, fig.height=8, fig.cap="Distribution of each biomarker by risk group."}
+par(mfrow = c(2, 4), mar = c(4, 4, 2, 1))
+colors <- c("#66c2a5", "#fc8d62", "#e78ac3")
+
+for (v in colnames(Y_all)) {
+  boxplot(raw[[v]] ~ raw$Risk_Group,
+          main     = v,
+          xlab     = "",
+          ylab     = v,
+          col      = colors,
+          names    = c("Low", "Mid", "High"),
+          cex.axis = 0.75)
+}
+par(mfrow = c(1, 1))
+```
+
+------------------------------------------------------------------------
+
+# 6. One-Way MANOVA
+
+MANOVA tests whether the **mean vector** differs across Risk Groups simultaneously across all 8 biomarkers.
+
+$$H_0: \boldsymbol{\mu}_{\text{Low}} = \boldsymbol{\mu}_{\text{Mid}} = \boldsymbol{\mu}_{\text{High}}$$
+
+## 6.1 Four Multivariate Test Statistics
+
+```{r manova-model}
+manova_model <- manova(
+  cbind(Glucose, HbA1c, HDL, Triglycerides,
+        Total_Cholesterol, BMI, Systolic_BP, Diastolic_BP
+  ) ~ Risk_Group, data = raw
+)
+```
+
+```{r manova-tests}
+cat("── Wilks' Lambda ──\n");           summary(manova_model, test = "Wilks")
+cat("\n── Pillai's Trace ──\n");        summary(manova_model, test = "Pillai")
+cat("\n── Hotelling-Lawley Trace ──\n");summary(manova_model, test = "Hotelling-Lawley")
+cat("\n── Roy's Largest Root ──\n");    summary(manova_model, test = "Roy")
+```
+
+```{r manova-clean-table}
+# Clean summary table
+wilks  <- summary(manova_model, test = "Wilks")$stats
+pillai <- summary(manova_model, test = "Pillai")$stats
+hl     <- summary(manova_model, test = "Hotelling-Lawley")$stats
+roy    <- summary(manova_model, test = "Roy")$stats
+
+data.frame(
+  Test      = c("Wilks' Lambda", "Pillai's Trace",
+                "Hotelling-Lawley", "Roy's Largest Root"),
+  Statistic = round(c(wilks[1,2], pillai[1,2], hl[1,2], roy[1,2]), 4),
+  F_value   = round(c(wilks[1,3], pillai[1,3], hl[1,3], roy[1,3]), 2),
+  p_value   = formatC(
+    c(wilks[1,6], pillai[1,6], hl[1,6], roy[1,6]),
+    format = "e", digits = 3
+  )
+)
+```
+
+## 6.2 H and E Matrices
+
+The MANOVA framework decomposes total variation into:
+
+-   **H** (Hypothesis / Between-Group SSCP): variation *due to* group differences
+-   **E** (Error / Within-Group SSCP): variation *within* groups
+
+All four test statistics are functions of **H** and **E**.
+
+```{r H-E-matrices}
+g      <- raw$Risk_Group
+groups <- levels(g)
+grand_mean <- colMeans(Y_all)
+
+E <- matrix(0, p, p)
+H <- matrix(0, p, p)
+
+for (lev in groups) {
+  Yi     <- Y_all[g == lev, ]
+  ni     <- nrow(Yi)
+  mean_i <- colMeans(Yi)
+
+  # Within-group SSCP (Error)
+  E <- E + t(Yi - matrix(mean_i, ni, p, byrow = TRUE)) %*%
+           (Yi - matrix(mean_i, ni, p, byrow = TRUE))
+
+  # Between-group SSCP (Hypothesis)
+  d <- matrix(mean_i - grand_mean, ncol = 1)
+  H <- H + ni * d %*% t(d)
+}
+
+cat("H matrix (Between-Group SSCP):\n")
+round(H, 1)
+```
+
+```{r E-matrix}
+cat("E matrix (Within-Group SSCP):\n")
+round(E, 1)
+```
+
+## 6.3 Eigenvalues of E⁻¹H
+
+The eigenvalues of $\mathbf{E}^{-1}\mathbf{H}$ quantify how much group separation exists in each **discriminant direction**. A large first eigenvalue relative to the rest means that essentially one direction separates the groups.
+
+```{r eigenvalues-EinvH}
+EinvH   <- solve(E) %*% H
+eig_all <- eigen(EinvH)
+
+eig_vals <- Re(eig_all$values)
+eig_pos  <- eig_vals[eig_vals > 1e-8]
+eig_prop <- eig_pos / sum(eig_pos)
+
+data.frame(
+  Discriminant = paste0("z", seq_along(eig_pos)),
+  Eigenvalue   = round(eig_pos, 4),
+  Proportion   = paste0(round(eig_prop * 100, 1), "%")
+)
+```
+
+**Interpretation:** The first discriminant captures `r paste0(round(eig_prop[1]*100, 1), "%")` of total group separation — meaning the Low / Intermediate / High risk groups are almost entirely separated along **one multivariate direction**, not multiple.
+
+## 6.4 First Discriminant Function
+
+The first discriminant function is $z_1 = \mathbf{a}_1^\top \mathbf{y}$, where $\mathbf{a}_1$ is the eigenvector of $\mathbf{E}^{-1}\mathbf{H}$ for the largest eigenvalue.
+
+```{r discriminant-function}
+disc1 <- Re(eig_all$vectors[, 1])
+names(disc1) <- colnames(Y_all)
+
+cat("z1 loadings:\n")
+round(disc1, 4)
+
+cat("\nVariables ranked by |loading|:\n")
+sort(abs(disc1), decreasing = TRUE)
+```
+
+**Interpretation:** Variables with the largest absolute loading drive the separation between risk groups in the discriminant space.
+
+## 6.5 Follow-Up Univariate ANOVAs
+
+After a significant MANOVA, univariate ANOVAs identify *which* variables contribute most.
+
+```{r followup-anova}
+summary.aov(manova_model)
+```
+
+------------------------------------------------------------------------
+
+# 7. Summary of Key Results
+
+```{r summary-table}
+data.frame(
+  Analysis  = c(
+    "One-Sample Hotelling's T²",
+    "PCA — Components Retained (Kaiser)",
+    "PCA — Variance Explained",
+    "MANOVA — Wilks' Lambda",
+    "MANOVA — Pillai's Trace",
+    "Eigenvalue λ₁ of E⁻¹H",
+    "Eigenvalue λ₂ of E⁻¹H",
+    "% Separation in 1st Discriminant"
+  ),
+  Result = c(
+    paste0("T² = ", round(T2, 1), ", F(", df1, ",", df2, ") = ", round(F_stat, 1), ", p < 0.001"),
+    paste(kaiser_pcs, collapse = ", "),
+    paste0(round(cum_var[max(kaiser_pcs)] * 100, 1), "%"),
+    paste0(round(wilks[1,2], 4), ", F = ", round(wilks[1,3], 1), ", p < 0.001"),
+    paste0(round(pillai[1,2], 4), ", F = ", round(pillai[1,3], 1), ", p < 0.001"),
+    round(eig_pos[1], 3),
+    round(eig_pos[2], 3),
+    paste0(round(eig_prop[1] * 100, 1), "%")
+  )
+)
+```
+
+------------------------------------------------------------------------
+
+# Session Info
+
+```{r session-info}
+sessionInfo()
+```
